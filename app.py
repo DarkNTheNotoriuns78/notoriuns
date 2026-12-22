@@ -1,57 +1,62 @@
 import time
-import sqlite3
 import feedparser
-import subprocess
 import os
 import requests
+import json
 from datetime import datetime
 from threading import Thread
 from flask import Flask, jsonify, render_template_string
+from flask_sqlalchemy import SQLAlchemy
 from dotenv import load_dotenv
 
 # --- CONFIGURAÇÃO ---
 load_dotenv()
 API_KEY = os.getenv("GEMINI_API_KEY")
+DATABASE_URL = os.getenv("DATABASE_URL")
 
-# --- IA COM FALLBACK (VERSÃO BLINDADA) ---
-def summarize_with_ai(title, summary, lang="pt"):
+app = Flask(__name__)
+# Configuração do banco PostgreSQL
+app.config['SQLALCHEMY_DATABASE_URI'] = DATABASE_URL
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+db = SQLAlchemy(app)
+
+# --- MODELO DE DADOS ---
+class News(db.Model):
+    __tablename__ = 'news'
+    id = db.Column(db.Integer, primary_key=True)
+    title = db.Column(db.String(255), unique=True, nullable=False)
+    summary_pt = db.Column(db.Text)
+    summary_en = db.Column(db.Text)
+    source = db.Column(db.String(100))
+    category = db.Column(db.String(50))
+    link = db.Column(db.String(255))
+    published_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+# --- IA COM FALLBACK E TRADUÇÃO ---
+def summarize_with_ai(title, summary):
     if not API_KEY:
-        return summary[:150] + "..."
+        return summary[:150], summary[:150]
     try:
         model_name = "gemini-1.5-flash" 
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={API_KEY}"
-        payload = {"contents": [{"parts": [{"text": f"Resuma em 2 linhas impactantes em {lang}. Título: {title}. Resumo: {summary}"}]}]}
+        # Pedindo ambos os idiomas de uma vez
+        prompt = f"Resuma o seguinte título e texto em JSON com dois campos: 'pt' e 'en'. Título: {title}. Texto: {summary}"
+        payload = {"contents": [{"parts": [{"text": prompt}]}]}
         headers = {'Content-Type': 'application/json'}
         response = requests.post(url, json=payload, headers=headers)
         
         if response.status_code == 200:
             data = response.json()
-            if 'candidates' in data and len(data['candidates']) > 0:
-                return data['candidates'][0]['content']['parts'][0]['text']
-        return summary[:150] + "..."
+            text = data['candidates'][0]['content']['parts'][0]['text']
+            text = text.replace('```json', '').replace('```', '')
+            res = json.loads(text)
+            return res.get('pt', summary[:150]), res.get('en', summary[:150])
+        return summary[:150], summary[:150]
     except Exception as e:
         print(f"[-] Erro IA: {e}")
-        return summary[:150] + "..."
+        return summary[:150], summary[:150]
 
 # --- INFRAESTRUTURA ---
-app = Flask(__name__)
-DB_NAME = 'notoriuns.db'
-
-def get_db_connection():
-    conn = sqlite3.connect(DB_NAME, check_same_thread=False, timeout=30)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-def init_db():
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    # Adicionado campo 'link' na criação da tabela caso não exista
-    cursor.execute('''CREATE TABLE IF NOT EXISTS news 
-                      (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT UNIQUE, summary TEXT, 
-                       source TEXT, category TEXT, link TEXT, published_at TEXT)''')
-    conn.commit()
-    conn.close()
-
 RSS_SOURCES = {
     'economia': 'https://www.cnbc.com/id/100003114/device/rss/rss.html',
     'politica': 'https://rss.politico.com/politics-news.xml',
@@ -59,52 +64,49 @@ RSS_SOURCES = {
 }
 
 def scraper_loop():
-    print("[+] Scraper iniciado.")
+    print("[+] Scraper iniciado (Supabase/Postgres).")
     while True:
         try:
-            conn = get_db_connection()
-            cursor = conn.cursor()
-            for category, url in RSS_SOURCES.items():
-                feed = feedparser.parse(url)
-                for entry in feed.entries[:4]:
-                    title = entry.get('title', 'Sem Título')
-                    raw_summary = entry.get('summary', 'Resumo indisponível.')
-                    source = entry.get('source', {}).get('title', 'Agência Global')
-                    link = entry.get('link', '#')
-                    
-                    curated_summary = summarize_with_ai(title, raw_summary, "pt")
-
-                    try:
-                        cursor.execute('INSERT INTO news (title, summary, source, category, link, published_at) VALUES (?, ?, ?, ?, ?, ?)',
-                                       (title, curated_summary, source, category, link, datetime.now().isoformat()))
-                    except sqlite3.IntegrityError:
-                        continue
-            
-            conn.commit()
-            conn.close()
+            with app.app_context():
+                for category, url in RSS_SOURCES.items():
+                    feed = feedparser.parse(url)
+                    for entry in feed.entries[:4]:
+                        title = entry.get('title', 'Sem Título')
+                        if not News.query.filter_by(title=title).first():
+                            raw = entry.get('summary', 'Resumo indisponível.')
+                            pt, en = summarize_with_ai(title, raw)
+                            new_news = News(
+                                title=title, 
+                                summary_pt=pt, 
+                                summary_en=en, 
+                                source=entry.get('source', {}).get('title', 'Agência Global'), 
+                                category=category, 
+                                link=entry.get('link', '#'), 
+                                published_at=datetime.utcnow()
+                            )
+                            db.session.add(new_news)
+                db.session.commit()
             print("[+] Base de dados atualizada.")
         except Exception as e:
             print(f"[-] Erro no Scraper: {e}")
         time.sleep(600)
 
-# Inicializa banco e thread
-init_db()
+# Inicializa o banco no contexto da aplicação
+with app.app_context():
+    db.create_all()
 Thread(target=scraper_loop, daemon=True).start()
 
+# --- ROTAS ---
 @app.route('/api/news')
 def get_news():
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute('SELECT * FROM news ORDER BY published_at DESC LIMIT 24')
-    rows = [dict(row) for row in cursor.fetchall()]
-    conn.close()
-    return jsonify(rows)
+    news = News.query.order_by(News.published_at.desc()).limit(24).all()
+    return jsonify([{'title': n.title, 'pt': n.summary_pt, 'en': n.summary_en, 'category': n.category, 'link': n.link} for n in news])
 
 @app.route('/')
 def home():
     html_content = '''<!DOCTYPE html>
 <html lang="pt-BR">
-<head><meta charset="UTF-8"><title>NOTORIUNS ／/ GLOBAL INTELLIGENCE</title>
+<head><meta charset="UTF-8"><title>NOTORIUNS // WORDEXPRESS</title>
 <style>
     :root { --bg: #050505; --surface-1: #0d0d0d; --accent: #00ffcc; --text-primary: #e0e0e0; --text-muted: #777777; --border: #222222; } 
     body { background: var(--bg); color: var(--text-primary); font-family: 'Consolas', monospace; padding: 2rem; } 
@@ -119,7 +121,7 @@ def home():
 </style></head>
 <body>
     <div class="header-bar">
-        <h1>[NOTORIUNS ／/ WORDEXPRESS]</h1>
+        <h1>[NOTORIUNS // WORDEXPRESS]</h1>
         <select id="lang-select">
             <option value="pt">Português (PT)</option>
             <option value="en">English (EN)</option>
@@ -127,23 +129,26 @@ def home():
     </div>
     <div class="grid" id="news-grid"><p>CONECTANDO NODOS...</p></div>
 <script>
+let newsData = [];
 async function loadNews() { 
     try { 
         const res = await fetch('/api/news'); 
-        const data = await res.json(); 
-        if(data.length > 0) { 
-            document.getElementById('news-grid').innerHTML = data.map(i => `
-                <div class="card" onclick="window.open('${i.link}', '_blank')">
-                    <div class="badge">[ ${i.category} ]</div>
-                    <h3>${i.title}</h3>
-                    <p>${i.summary}</p>
-                </div>
-            `).join(''); 
-        } 
+        newsData = await res.json(); 
+        render();
     } catch(e) { console.error("Erro ao buscar:", e); } 
 } 
-loadNews(); 
-setInterval(loadNews, 30000);
+function render() {
+    const lang = document.getElementById('lang-select').value;
+    document.getElementById('news-grid').innerHTML = newsData.map(i => `
+        <div class="card" onclick="window.open('${i.link}', '_blank')">
+            <div class="badge">[ ${i.category} ]</div>
+            <h3>${i.title}</h3>
+            <p>${i[lang]}</p>
+        </div>
+    `).join('');
+}
+document.getElementById('lang-select').onchange = render;
+loadNews(); setInterval(loadNews, 30000);
 </script></body></html>'''
     return render_template_string(html_content)
 
