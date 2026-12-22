@@ -1,4 +1,5 @@
 feedparser==6.0.11
-Pillow==10.3.0
+Pillow==10.3.0 --only-binary :all:
 Flask==3.0.3
 requests==2.31.0
+gunicorn==21.2.0
