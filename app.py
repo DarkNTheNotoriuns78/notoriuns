@@ -18,7 +18,6 @@ def summarize_with_ai(title, summary, lang="pt"):
     if not API_KEY:
         return summary[:150] + "..."
     try:
-        # Tentativa 1: gemini-1.5-flash
         model_name = "gemini-1.5-flash" 
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={API_KEY}"
         payload = {"contents": [{"parts": [{"text": f"Resuma em 2 linhas impactantes em {lang}. Título: {title}. Resumo: {summary}"}]}]}
@@ -29,15 +28,6 @@ def summarize_with_ai(title, summary, lang="pt"):
             data = response.json()
             if 'candidates' in data and len(data['candidates']) > 0:
                 return data['candidates'][0]['content']['parts'][0]['text']
-        else:
-            # Tentativa 2: gemini-1.5-flash-8b
-            model_name = "gemini-1.5-flash-8b"
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={API_KEY}"
-            response = requests.post(url, json=payload, headers=headers)
-            if response.status_code == 200:
-                data = response.json()
-                return data['candidates'][0]['content']['parts'][0]['text']
-                
         return summary[:150] + "..."
     except Exception as e:
         print(f"[-] Erro IA: {e}")
@@ -45,6 +35,7 @@ def summarize_with_ai(title, summary, lang="pt"):
 
 # --- INFRAESTRUTURA ---
 app = Flask(__name__)
+# No Render, usamos o diretório atual, mas lembre-se: é volátil!
 DB_NAME = 'notoriuns.db'
 
 def get_db_connection():
@@ -68,8 +59,8 @@ RSS_SOURCES = {
 }
 
 def scraper_loop():
+    print("[+] Scraper iniciado.")
     while True:
-        print("[+] Caçador em ação: curadoria via Gemini...")
         try:
             conn = get_db_connection()
             cursor = conn.cursor()
@@ -79,23 +70,25 @@ def scraper_loop():
                     title = entry.get('title', 'Sem Título')
                     raw_summary = entry.get('summary', 'Resumo indisponível.')
                     source = entry.get('source', {}).get('title', 'Agência Global')
-                    link = entry.get('link', '#')
-
+                    
                     curated_summary = summarize_with_ai(title, raw_summary, "pt")
 
-                    cursor.execute('INSERT OR IGNORE INTO news (title, summary, source, category, link, published_at) VALUES (?, ?, ?, ?, ?, ?)',
-                                   (title, curated_summary, source, category, link, datetime.now().isoformat()))
-                    
-                    if cursor.rowcount == 1:
-                        print(f"[!] Nova inteligência: {title}")
-                        subprocess.Popen(['python', 'instagram_gen.py', title, category, source])
-
+                    try:
+                        cursor.execute('INSERT INTO news (title, summary, source, category, published_at) VALUES (?, ?, ?, ?, ?)',
+                                       (title, curated_summary, source, category, datetime.now().isoformat()))
+                    except sqlite3.IntegrityError:
+                        continue # Pula se já existir
+            
             conn.commit()
             conn.close()
             print("[+] Base de dados atualizada.")
         except Exception as e:
-            print(f"[-] Erro: {e}")
+            print(f"[-] Erro no Scraper: {e}")
         time.sleep(600)
+
+# Inicializa banco e thread
+init_db()
+Thread(target=scraper_loop, daemon=True).start()
 
 @app.route('/api/news')
 def get_news():
@@ -110,13 +103,11 @@ def get_news():
 def home():
     html_content = '''<!DOCTYPE html>
 <html lang="pt-BR">
-<head><meta charset="UTF-8"><title>NOTORIUNS // GLOBAL INTELLIGENCE</title>
-<style>:root { --bg: #050505; --surface-1: #0d0d0d; --accent: #00ffcc; --text-primary: #e0e0e0; --text-muted: #777777; --border: #222222; } body { background: var(--bg); color: var(--text-primary); font-family: 'Consolas', monospace; padding: 2rem; } .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; } .card { background: var(--surface-1); padding: 1.25rem; border: 1px solid var(--border); } .badge { color: var(--accent); font-size: 10px; text-transform: uppercase; margin-bottom: 10px; font-weight: bold; } h3 { font-size: 14px; margin: 0 0 10px 0; color: #ffffff; } p { font-size: 12px; color: var(--text-muted); margin: 0 0 1.2rem 0; }</style></head>
-<body><h1>[NOTORIUNS // WORDEXPRESS]</h1><div class="grid" id="news-grid"><p>CONECTANDO NODOS...</p></div>
-<script>async function loadNews() { const res = await fetch('/api/news'); const data = await res.json(); document.getElementById('news-grid').innerHTML = data.map(i => `<div class="card"><div class="badge">[ ${i.category} ]</div><h3>${i.title}</h3><p>${i.summary}</p></div>`).join(''); } loadNews(); setInterval(loadNews, 8000);</script></body></html>'''
+<head><meta charset="UTF-8"><title>NOTORIUNS ／/ GLOBAL INTELLIGENCE</title>
+<style>:root { --bg: #050505; --surface-1: #0d0d0d; --accent: #00ffcc; --text-primary: #e0e0e0; --text-muted: #777777; --border: #222222; } body { background: var(--bg); color: var(--text-primary); font-family: 'Consolas', monospace; padding: 2rem; } .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; } .card { background: var(--surface-1); padding: 1.25rem; border: 1px solid var(--border); } .badge { color: var(--accent); font-size: 10px; text-transform: uppercase; margin-bottom: 10px; font-weight: bold; } h3 { font-size: 14px; margin: 0 0 10px 0; color: #ffffff; } p { font-size: 12px; color: var(--text-muted); margin: 0 0 1.2rem 0; } </style></head>
+<body><h1>[NOTORIUNS ／/ WORDEXPRESS]</h1><div class="grid" id="news-grid"><p>CONECTANDO NODOS...</p></div>
+<script>async function loadNews() { try { const res = await fetch('/api/news'); const data = await res.json(); if(data.length > 0) { document.getElementById('news-grid').innerHTML = data.map(i => `<div class="card"><div class="badge">[ ${i.category} ]</div><h3>${i.title}</h3><p>${i.summary}</p></div>`).join(''); } } catch(e) { console.error("Erro ao buscar:", e); } } loadNews(); setInterval(loadNews, 30000);</script></body></html>'''
     return render_template_string(html_content)
 
 if __name__ == '__main__':
-    init_db()
-    Thread(target=scraper_loop, daemon=True).start()
     app.run(host='0.0.0.0', port=5000, debug=True)
