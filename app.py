@@ -15,9 +15,12 @@ API_KEY = os.getenv("GEMINI_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 app = Flask(__name__)
-# Configuração do banco PostgreSQL
+# Configuração do banco PostgreSQL com timeout para evitar travamentos
 app.config['SQLALCHEMY_DATABASE_URI'] = DATABASE_URL
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
+    "connect_args": {"connect_timeout": 30}
+}
 db = SQLAlchemy(app)
 
 # --- MODELO DE DADOS ---
